@@ -4,6 +4,7 @@ from datetime import datetime
 import asyncio
 import inspect
 import os
+import time
 from pathlib import Path
 
 from patchright.async_api import Page
@@ -571,6 +572,9 @@ class DouYinVideo(DouYinBaseUploader):
         if self.publish_strategy == DOUYIN_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time_douyin(page, self.publish_date)
 
+        # 发布最多尝试 120 秒：点「发布」后等待跳转到作品管理页即成功；
+        # 若一直不跳转（定时/校验/弹窗异常），超时后抛错退出，避免无限空转堵死批处理。
+        publish_deadline = time.monotonic() + 120
         while True:
             try:
                 publish_button = page.get_by_role("button", name="发布", exact=True)
@@ -583,6 +587,11 @@ class DouYinVideo(DouYinBaseUploader):
                 douyin_logger.success(_msg("🥳", "视频发布成功，小人开心收工"))
                 break
             except Exception:
+                if time.monotonic() > publish_deadline:
+                    raise RuntimeError(
+                        "抖音发布超时：点击「发布」后 120 秒内未跳转到作品管理页"
+                        "（可能定时时间无效、内容校验未过或有弹窗拦截）"
+                    )
                 await self.handle_auto_video_cover(page)
                 douyin_logger.info(_msg("🏃", "小人正在冲刺发布视频"))
                 if self.debug:

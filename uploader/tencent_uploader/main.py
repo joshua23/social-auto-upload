@@ -9,6 +9,7 @@ from pathlib import Path
 
 from patchright.async_api import Page
 from patchright.async_api import Playwright
+from patchright.async_api import TimeoutError as PlaywrightTimeoutError
 from patchright.async_api import async_playwright
 
 from conf import BASE_DIR, DEBUG_MODE, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
@@ -17,6 +18,7 @@ from utils.base_social_media import set_init_script
 from utils.log import tencent_logger
 
 TENCENT_LOGIN_URL = "https://channels.weixin.qq.com"
+TENCENT_HOME_URL = "https://channels.weixin.qq.com/platform"
 TENCENT_UPLOAD_URL = "https://channels.weixin.qq.com/platform/post/create"
 TENCENT_MANAGE_URL = "https://channels.weixin.qq.com/platform/post/list"
 TENCENT_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
@@ -111,17 +113,22 @@ async def cookie_auth(account_file):
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
             page = await context.new_page()
-            await page.goto(TENCENT_UPLOAD_URL)
-            await page.wait_for_url(TENCENT_UPLOAD_URL, timeout=5000)
+            await page.goto(TENCENT_HOME_URL)
+            await page.wait_for_load_state("domcontentloaded")
+            await asyncio.sleep(3)
 
-            login_markers = [
-                page.get_by_text("扫码登录", exact=True).first,
-                page.get_by_text("发表视频", exact=True).first,
-                page.get_by_role("button", name="发表").first,
-            ]
+            # cookie 过期会被重定向到 login.html（该页并不含「扫码登录」字样，
+            # 旧逻辑只判断该字样缺失，会把登录页误判为已登录）。改为：
+            # 1) URL 落到 login 即失效；2) 正向要求「发表视频」入口出现才算有效。
+            if "login" in page.url.lower():
+                tencent_logger.info(_msg("🥹", "cookie 已失效（被重定向到登录页），得重新登录一下"))
+                return False
 
-            if await login_markers[0].count():
-                tencent_logger.info(_msg("🥹", "cookie 已失效，得重新登录一下"))
+            entry = page.get_by_text("发表视频", exact=True).first
+            try:
+                await entry.wait_for(state="attached", timeout=8000)
+            except PlaywrightTimeoutError:
+                tencent_logger.info(_msg("🥹", "cookie 已失效（未见发表入口），得重新登录一下"))
                 return False
 
             tencent_logger.success(_msg("🥳", "cookie 有效"))
@@ -495,8 +502,26 @@ class TencentBaseUploader(BaseVideoUploader):
         await page.locator("div.input-editor").click()
 
     async def open_upload_page(self, page: Page) -> None:
-        await page.goto(TENCENT_UPLOAD_URL)
-        await page.wait_for_url(TENCENT_UPLOAD_URL)
+        # 视频号后台是 SPA：直接 goto /platform/post/create 会被路由守卫弹回首页，
+        # 必须先进首页、再点击「发表视频」做客户端路由，发表页与文件输入框才会渲染。
+        # 批量连续上传时偶发渲染慢，故整体重试至多 3 次、放宽各步等待时间。
+        last_err: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                await page.goto(TENCENT_HOME_URL)
+                await page.wait_for_url(f"{TENCENT_HOME_URL}**", timeout=20000)
+                publish_entry = page.get_by_text("发表视频", exact=True).first
+                await publish_entry.wait_for(state="visible", timeout=25000)
+                await publish_entry.click()
+                await page.wait_for_url(f"{TENCENT_UPLOAD_URL}**", timeout=20000)
+                # 文件输入框通常隐藏，set_input_files 不要求可见，等其挂载到 DOM 即可。
+                await page.locator('input[type="file"]').wait_for(state="attached", timeout=20000)
+                return
+            except PlaywrightTimeoutError as exc:
+                last_err = exc
+                tencent_logger.warning(_msg("😵", f"进入发表页第 {attempt} 次未就绪，重试中…"))
+                await asyncio.sleep(2)
+        raise RuntimeError(f"视频号发表页多次未能就绪（文件输入框始终未出现）：{last_err}")
 
     async def upload_video_file(self, page: Page, file_path: str) -> None:
         file_input = page.locator('input[type="file"]')

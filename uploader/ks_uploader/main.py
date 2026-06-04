@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -345,8 +346,22 @@ class KSBaseUploader(BaseVideoUploader):
             return
 
         await asyncio.sleep(1)
-        # 4. 按 Enter 确认
+        # 4. 确认并彻底关闭日期面板。Enter 偶发不收起面板，会残留 picker 遮挡「发布」按钮，
+        #    故优先点面板里的「确定」，再点空白区让面板收起。
         await page.keyboard.press("Enter")
+        await asyncio.sleep(1)
+        for ok_sel in (".ant-picker-ok button", ".ant-picker-dropdown button:has-text('确定')"):
+            try:
+                ok_btn = page.locator(ok_sel).first
+                if await ok_btn.count() and await ok_btn.is_visible():
+                    await ok_btn.click()
+                    break
+            except Exception:
+                pass
+        try:
+            await page.get_by_text("发布设置", exact=True).first.click()  # 点空白处收起面板
+        except Exception:
+            pass
         await asyncio.sleep(2)
         kuaishou_logger.info(f"✅ 定时发布时间已设置为 {publish_date_str}")
 
@@ -527,24 +542,34 @@ class KSVideo(KSBaseUploader):
             if self.publish_strategy == KUAISHOU_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
                 await self.set_schedule_time(page, self.publish_date)
 
+            # 发布按钮文字始终是「发布」（即使定时发布）。真正的拦路虎是偶发的满意度调查/
+            # 引导弹窗，其遮罩会让「发布」按钮被判定为被覆盖、点击被吞掉，页面不跳转。
+            # 故每轮先按 Esc 关弹窗，再对「发布」用 force=True 强制点击穿透遮罩。
+            # 发布最多尝试 120 秒，避免点击后页面不跳转导致无限空转。
+            publish_deadline = time.monotonic() + 120
             while True:
                 try:
-                    publish_button = page.get_by_text("发布", exact=True)
+                    try:
+                        await page.keyboard.press("Escape")  # 关掉满意度调查/引导浮层
+                    except Exception:
+                        pass
+                    publish_button = page.get_by_text("发布", exact=True).first
                     if await publish_button.count() > 0:
-                        await publish_button.click()
+                        await publish_button.click(force=True)
 
                     await asyncio.sleep(1)
                     confirm_button = page.get_by_text("确认发布")
                     if await confirm_button.count() > 0:
-                        await confirm_button.click()
+                        await confirm_button.click(force=True)
 
-                    await page.wait_for_url(KUAISHOU_MANAGE_URL_PATTERN, timeout=5000)
+                    # 定时稿件发布后可能落到不同 status 标签，放宽为匹配任意管理页。
+                    await page.wait_for_url("**/article/manage/video**", timeout=5000)
                     kuaishou_logger.success(_msg("🥳", "视频发布成功，小人开心收工"))
                     break
                 except Exception as exc:
-                    kuaishou_logger.info(_msg("🏃", f"小人正在冲刺发布视频: {exc}"))
-                    if self.debug:
-                        await page.screenshot(full_page=True)
+                    if time.monotonic() > publish_deadline:
+                        raise RuntimeError(f"快手发布超时：120 秒内未跳转到管理页（当前URL={page.url}）（{exc}）")
+                    kuaishou_logger.info(_msg("🏃", "小人正在冲刺发布视频"))
                     await asyncio.sleep(1)
 
             upload_success = True
